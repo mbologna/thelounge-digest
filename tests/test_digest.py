@@ -172,25 +172,10 @@ class TestNickColor(unittest.TestCase):
     def test_palette_has_32_entries(self):
         self.assertEqual(len(digest._NICK_COLORS), 32)
 
-    def test_matches_thelounge_algorithm(self):
-        # TheLounge: 1 + (sum_of_charCodes % 32) → color-N (colorClass.ts)
-        # Our mapping: _NICK_COLORS[sum(ord) % 32]
-        for nick in ["alice", "bob", "Michele", "ChanServ", "foobar"]:
-            expected = digest._NICK_COLORS[sum(ord(c) for c in nick) % 32]
-            self.assertEqual(digest.nick_color(nick), expected)
-
-    def test_deterministic_across_all_32_slots(self):
-        # 32 nicks that cover all slots must each get a valid colour.
-        seen_colors = set()
-        for i in range(32):
-            # Craft a nick whose char-sum mod 32 == i.
-            # Single char with ord == i + 32 (printable range) works for i < 96.
-            nick = chr(i + 32) * 3  # e.g. "   " for i=0, "!!!" for i=1 …
-            color = digest.nick_color(nick)
-            self.assertIn(color, digest._NICK_COLORS)
-            seen_colors.add(color)
-        # All 32 slots produce valid (not necessarily unique) colours.
-        self.assertGreater(len(seen_colors), 0)
+    def test_matches_thelounge_color_classes(self):
+        # The Lounge's color-N is 1 + sum of char codes % 32: alice sums to 510.
+        self.assertEqual(digest.nick_color_index("alice"), 30)
+        self.assertEqual(digest.nick_color_index(" "), 0)
 
 
 class TestBuildNickColors(unittest.TestCase):

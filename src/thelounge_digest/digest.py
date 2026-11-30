@@ -182,6 +182,19 @@ def snapshot_db(src_path):
     return snap_path
 
 
+# The message types a digest shows; the cursor moves only past these.
+_DIGEST_TYPES = "type IN ('message','notice','action','topic','kick')"
+
+
+def _channel_filter(channel, network_uuid):
+    """The WHERE condition and parameters selecting a channel's digest messages:
+    on (network, channel) when the network UUID is known, else on the channel
+    name alone."""
+    if network_uuid:
+        return f"network=? AND channel=? AND {_DIGEST_TYPES}", (network_uuid, channel)
+    return f"channel=? AND {_DIGEST_TYPES}", (channel,)
+
+
 def fetch_messages(conn, channel, last_id, network_uuid=None, since_ms=0):
     """
     Fetch new messages for a channel since last_id.
@@ -198,25 +211,13 @@ def fetch_messages(conn, channel, last_id, network_uuid=None, since_ms=0):
     A kick keeps the kicked nick (msg.target, a user object) as "kicked"; its
     text is the kick reason.
     """
-    if network_uuid:
-        query = (
-            "SELECT id, time, type, channel, msg "
-            "FROM messages "
-            "WHERE network=? AND channel=? AND type IN ('message','notice','action','topic','kick') "
-            "AND id > ? AND time > ? "
-            "ORDER BY id ASC"
-        )
-        cursor = conn.execute(query, (network_uuid, channel, last_id, since_ms))
-    else:
-        query = (
-            "SELECT id, time, type, channel, msg "
-            "FROM messages "
-            "WHERE channel=? AND type IN ('message','notice','action','topic','kick') "
-            "AND id > ? AND time > ? "
-            "ORDER BY id ASC"
-        )
-        cursor = conn.execute(query, (channel, last_id, since_ms))
-    rows = cursor.fetchall()
+    where, params = _channel_filter(channel, network_uuid)
+    # nosec B608 below: the SQL is constant, the values are parameters.
+    rows = conn.execute(
+        f"SELECT id, time, type, channel, msg FROM messages WHERE {where} "  # nosec B608
+        "AND id > ? AND time > ? ORDER BY id ASC",
+        (*params, last_id, since_ms),
+    ).fetchall()
     result = []
     for row in rows:
         try:
@@ -247,19 +248,11 @@ def max_id_after(conn, channel, last_id, network_uuid=None):
     the current head in one run instead of re-scanning a growing backlog
     (and re-chunking it into an ever-larger digest) every run.
     """
-    if network_uuid:
-        row = conn.execute(
-            "SELECT MAX(id) FROM messages WHERE network=? AND channel=? "
-            "AND type IN ('message','notice','action','topic','kick') AND id > ?",
-            (network_uuid, channel, last_id),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT MAX(id) FROM messages WHERE channel=? "
-            "AND type IN ('message','notice','action','topic','kick') AND id > ?",
-            (channel, last_id),
-        ).fetchone()
-    return row[0]
+    where, params = _channel_filter(channel, network_uuid)
+    return conn.execute(
+        f"SELECT MAX(id) FROM messages WHERE {where} AND id > ?",  # nosec B608 - constant SQL
+        (*params, last_id),
+    ).fetchone()[0]
 
 
 def extract_urls(text):
@@ -334,21 +327,21 @@ def strip_irc_formatting(text):
     return _IRC_CTRL.sub("", text)
 
 
-def nick_color(nick):
-    """Return the emoji for nick, mirroring TheLounge's color-1…32 assignment.
+def nick_color_index(nick):
+    """The index into _NICK_COLORS of nick's colour, mirroring TheLounge's color-1…32.
 
     TheLounge: 1 + (sum_of_charCodes % 32)  (client/js/helpers/colorClass.ts)
     Python:    sum(ord(c) for c in nick) % 32  → index into _NICK_COLORS
     For ASCII nicks (standard IRC), ord() == charCodeAt() exactly.
     """
-    return _NICK_COLORS[sum(ord(c) for c in nick) % 32]
+    return sum(ord(c) for c in nick) % len(_NICK_COLORS)
 
 
 def build_nick_colors(channel_pairs, channel_messages, bots):
     """Build nick→emoji map for all non-bot nicks seen across channels.
 
     Each nick prefers the emoji given by its TheLounge-parity hash
-    (nick_color), but if that slot is already taken by another nick in this
+    (nick_color_index), but if that slot is already taken by another nick in this
     digest, the next free slot in _NICK_COLORS is used instead so that no two
     nicks share an emoji (unless there are more than 32 distinct nicks).
     """
@@ -360,7 +353,7 @@ def build_nick_colors(channel_pairs, channel_messages, bots):
             nick = msg["nick"]
             if nick in colors or nick in bots:
                 continue
-            preferred = sum(ord(c) for c in nick) % palette_size
+            preferred = nick_color_index(nick)
             index = preferred
             for _ in range(palette_size):
                 if index not in used_indices:
@@ -689,18 +682,7 @@ def main(env=None):
             print("Init mode: setting cursor to current head for all channels.")
             for network, channel in channel_pairs:
                 key = f"{network}/{channel}"
-                uuid = network_uuids.get(network)
-                if uuid:
-                    row = conn.execute(
-                        "SELECT MAX(id) FROM messages WHERE network=? AND channel=?",
-                        (uuid, channel),
-                    ).fetchone()
-                else:
-                    row = conn.execute(
-                        "SELECT MAX(id) FROM messages WHERE channel=?",
-                        (channel,),
-                    ).fetchone()
-                max_id = row[0] or 0
+                max_id = max_id_after(conn, channel, 0, network_uuid=network_uuids.get(network)) or 0
                 new_cursor[key] = max_id
                 print(f"  {key}: cursor → {max_id}")
             save_cursor(config.cursor_file, new_cursor)
@@ -749,8 +731,7 @@ def main(env=None):
             keyword_matches = [msg for msgs in channel_messages.values() for msg in msgs if pattern.search(msg["text"])]
 
         # --- Check if there's anything to report ---
-        total_messages = sum(len(msgs) for msgs in channel_messages.values())
-        if total_messages == 0 and not trending_urls and not keyword_matches:
+        if not any(channel_messages.values()):
             print("Nothing new, skipping")
             sys.exit(0)
 

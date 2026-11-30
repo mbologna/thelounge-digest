@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import date, datetime, time
 from unittest import mock
 
@@ -1030,6 +1031,23 @@ class TestMain(unittest.TestCase):
             self._run(THELOUNGE_DB="", THELOUNGE_USERS_JSON="")
         self.assertEqual(cm.exception.code, 1)
         self.assertIn("Error: set THELOUNGE_USER", err.getvalue())
+
+    def test_cursor_moves_past_an_old_backlog_with_nothing_new(self):
+        os.makedirs(os.path.dirname(self.cursor_path))
+        with open(self.cursor_path, "w") as f:
+            json.dump({"Net/#one": 1, "Net/#two": 3, "Other/#other": 4}, f)
+        old_ms = int(datetime.now().timestamp() * 1000) - 48 * 3_600_000
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO messages VALUES (5, 'u-1', '#one', ?, 'message', ?)",
+                (old_ms, json.dumps({"from": {"nick": "eve"}, "text": "old"})),
+            )
+            conn.commit()
+        with mock.patch.object(digest, "post_to_apprise") as post, self.assertRaises(SystemExit) as cm:
+            self._run()
+        self.assertEqual(cm.exception.code, 0)
+        post.assert_not_called()
+        self.assertEqual(self._cursor()["Net/#one"], 5)
 
     def test_missing_apprise_url_is_an_error(self):
         with self.assertRaises(SystemExit) as cm:

@@ -750,6 +750,9 @@ def main(argv=None, env=None):
         # --- Check if there's anything to report ---
         if not any(channel_messages.values()):
             print("Nothing new, skipping")
+            # The cursor still moves past messages older than the lookback window.
+            if new_cursor != cursor and not dry_run:
+                save_cursor(config.cursor_file, new_cursor)
             sys.exit(0)
 
         # --- Format digest body ---

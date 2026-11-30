@@ -18,12 +18,14 @@ from unittest import mock
 from thelounge_digest import digest
 
 
-def _make_db(rows):
-    """Return an in-memory SQLite connection pre-populated with message rows.
+def _make_db(test, rows):
+    """Return an in-memory SQLite connection pre-populated with message rows,
+    closed when test ends.
 
     rows: list of (id, network, channel, time_ms, type_, nick, text)
     """
     conn = sqlite3.connect(":memory:")
+    test.addCleanup(conn.close)
     conn.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY, network TEXT, channel TEXT, time INTEGER, type TEXT, msg TEXT)"
     )
@@ -52,7 +54,7 @@ class TestFetchMessages(unittest.TestCase):
         ]
 
     def test_since_ms_filters_old_messages(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         # Set since_ms between old and recent — should exclude id=1.
         cutoff = self._BASE_MS - 5_000_000
         msgs = digest.fetch_messages(conn, self._CHAN, 0, network_uuid=self._NET, since_ms=cutoff)
@@ -62,12 +64,12 @@ class TestFetchMessages(unittest.TestCase):
         self.assertIn(3, ids)
 
     def test_since_ms_zero_returns_all(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         msgs = digest.fetch_messages(conn, self._CHAN, 0, network_uuid=self._NET, since_ms=0)
         self.assertEqual(len(msgs), 3)
 
     def test_last_id_still_respected_with_since_ms(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         # last_id=1 + since_ms well in the past → only ids 2 and 3
         msgs = digest.fetch_messages(conn, self._CHAN, 1, network_uuid=self._NET, since_ms=0)
         ids = [m["id"] for m in msgs]
@@ -88,19 +90,19 @@ class TestMaxIdAfter(unittest.TestCase):
         ]
 
     def test_returns_highest_id_regardless_of_time(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 0, network_uuid=self._NET), 3)
 
     def test_respects_last_id_floor(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 2, network_uuid=self._NET), 3)
 
     def test_none_when_nothing_after_last_id(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertIsNone(digest.max_id_after(conn, self._CHAN, 3, network_uuid=self._NET))
 
     def test_falls_back_to_channel_only_without_uuid(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 0), 3)
 
 
@@ -895,7 +897,7 @@ class TestFetchKick(unittest.TestCase):
 
 class TestFetchMessagesChannelOnly(unittest.TestCase):
     def test_without_uuid_filters_by_channel_and_skips_bad_json(self):
-        conn = _make_db([(1, "u-1", "#chan", 1000, "message", "alice", "hi")])
+        conn = _make_db(self, [(1, "u-1", "#chan", 1000, "message", "alice", "hi")])
         conn.execute("INSERT INTO messages VALUES (2, 'u-2', '#chan', 2000, 'message', 'not json')")
         with mock.patch("sys.stderr"):
             msgs = digest.fetch_messages(conn, "#chan", 0)

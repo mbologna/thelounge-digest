@@ -81,5 +81,5 @@ source = ["thelounge_digest"]
 [tool.coverage.report]
 # CI fails below this total (python-ci and ci-templates' python-test read
 # it). Raise it with the tests; don't lower it to merge.
-fail_under = 96
+fail_under = 98
 show_missing = true

@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -171,15 +172,15 @@ def snapshot_db(src_path):
     """
     fd, snap_path = tempfile.mkstemp(prefix="thelounge-snapshot-", suffix=".sqlite3")
     os.close(fd)
-    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30)
     try:
-        dst = sqlite3.connect(snap_path)
-        try:
+        with (
+            closing(sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30)) as src,
+            closing(sqlite3.connect(snap_path)) as dst,
+        ):
             src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    except BaseException:
+        os.unlink(snap_path)
+        raise
     return snap_path
 
 

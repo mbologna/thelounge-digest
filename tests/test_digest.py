@@ -829,11 +829,14 @@ class TestSnapshotDb(unittest.TestCase):
             finally:
                 os.unlink(snap_path)
 
-    def test_missing_db_raises(self):
+    def test_missing_db_raises_and_leaves_no_snapshot(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             missing = os.path.join(tmpdir, "does-not-exist.sqlite3")
-            with self.assertRaises(sqlite3.OperationalError):
+            snapshots = os.path.join(tmpdir, "tmp")
+            os.mkdir(snapshots)
+            with mock.patch.object(tempfile, "tempdir", snapshots), self.assertRaises(sqlite3.OperationalError):
                 digest.snapshot_db(missing)
+            self.assertEqual(os.listdir(snapshots), [])
 
 
 class TestNetworkUuids(unittest.TestCase):

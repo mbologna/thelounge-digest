@@ -31,7 +31,8 @@ a schedule.
 4. Collects messages containing any of `DIGEST_KEYWORDS` as a whole word
    (case-insensitive, with the word boundaries of The Lounge's own custom
    highlights, so `go` matches "go!" but not "google") and highlights the
-   keyword in bold.
+   keyword in bold. Links don't count: `rust` doesn't match
+   `https://rust-lang.org`.
 5. Builds the digest: a one-line count of messages, channels, trending links
    and keyword matches when more than one channel has news, then one section
    per channel, then the trending links (those shared in the most channels

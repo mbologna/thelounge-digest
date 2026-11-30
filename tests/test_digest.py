@@ -659,6 +659,17 @@ class TestHighlightKeywords(unittest.TestCase):
         parser.feed(result)
         self.assertEqual(parser.stack, [])
 
+    def test_keyword_inside_a_url_is_not_highlighted(self):
+        self.assertEqual(
+            digest.highlight_keywords("kernel news https://kernel.org/kernel?q=a&b kernel", ["kernel"]),
+            "<b>kernel</b> news https://kernel.org/kernel?q=a&amp;b <b>kernel</b>",
+        )
+
+    def test_has_keyword_ignores_urls(self):
+        pattern = digest.keyword_pattern(["rust"])
+        self.assertFalse(digest.has_keyword("see https://rust-lang.org/learn", pattern))
+        self.assertTrue(digest.has_keyword("https://example.com is about rust", pattern))
+
     def test_longest_keyword_wins(self):
         self.assertEqual(digest.highlight_keywords("python3", ["python", "python3"]), "<b>python3</b>")
 

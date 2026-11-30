@@ -257,9 +257,13 @@ def max_id_after(conn, channel, last_id, network_uuid=None):
     ).fetchone()[0]
 
 
+# One capture group, so split() leaves the URLs at the odd indexes.
+_URL_RE = re.compile(r"(https?://\S+)")
+
+
 def extract_urls(text):
     """Extract all http/https URLs from a string."""
-    return [u.rstrip(".,;:!?)\"'") for u in re.findall(r"https?://\S+", text)]
+    return [u.rstrip(".,;:!?)\"'") for u in _URL_RE.findall(text)]
 
 
 def format_time(time_ms):
@@ -458,8 +462,14 @@ def keyword_pattern(keywords):
     return re.compile(f"{_KW_BEFORE}({alternatives}){_KW_AFTER}", re.IGNORECASE)
 
 
+def has_keyword(text, pattern):
+    """Whether keyword_pattern()'s pattern matches text outside its URLs."""
+    return any(pattern.search(piece) for piece in _URL_RE.split(text)[::2])
+
+
 def highlight_keywords(text, keywords):
-    """HTML-escape text, bolding each whole-word keyword match (case-insensitive).
+    """HTML-escape text, bolding each whole-word keyword match (case-insensitive)
+    outside URLs: "rust" in https://rust-lang.org is part of the address.
 
     Matches are found in the raw text and every piece is escaped on its own, so
     a keyword can never match inside an entity (&amp;) or inside the <b> added
@@ -467,13 +477,17 @@ def highlight_keywords(text, keywords):
     the whole digest.
     """
     pattern = keyword_pattern(keywords)
-    if pattern is None:
-        return html_module.escape(text)
-    # split() with one capture group: the odd pieces are the matches.
-    return "".join(
-        f"<b>{html_module.escape(piece)}</b>" if i % 2 else html_module.escape(piece)
-        for i, piece in enumerate(pattern.split(text))
-    )
+    pieces = []
+    for i, part in enumerate(_URL_RE.split(text)):
+        if i % 2 or pattern is None:
+            pieces.append(html_module.escape(part))
+            continue
+        # split() with one capture group: the odd pieces are the matches.
+        pieces.extend(
+            f"<b>{html_module.escape(piece)}</b>" if j % 2 else html_module.escape(piece)
+            for j, piece in enumerate(pattern.split(part))
+        )
+    return "".join(pieces)
 
 
 def _append_group_body(lines, group, italic):
@@ -752,7 +766,9 @@ def main(argv=None, env=None):
         keyword_matches = []
         pattern = keyword_pattern(keywords)
         if pattern:
-            keyword_matches = [msg for msgs in channel_messages.values() for msg in msgs if pattern.search(msg["text"])]
+            keyword_matches = [
+                msg for msgs in channel_messages.values() for msg in msgs if has_keyword(msg["text"], pattern)
+            ]
 
         # --- Check if there's anything to report ---
         if not any(channel_messages.values()):

@@ -84,6 +84,9 @@ All settings are environment variables.
 - `--dry-run` builds the digest and prints it to stdout without sending it
   or saving the cursor.
 
+The two flags exclude each other, and an unknown flag is an error (exit
+status 2), so a mistyped `--dry-run` sends nothing. `--help` lists them.
+
 ## Running it
 
 The image is `ghcr.io/mbologna/thelounge-digest`, built for linux/amd64 and

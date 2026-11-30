@@ -14,6 +14,7 @@ TheLounge SQLite schema (logs/<user>.sqlite3):
   so that identically-named channels on different networks stay separate.
 """
 
+import argparse
 import html as html_module
 import json
 import os
@@ -638,10 +639,26 @@ def post_to_apprise(url, title, body):
     return bool(notifier.notify(title=title, body=body, notify_type="info", body_format="html", tag="digest"))
 
 
-def main(env=None):
-    """Run the digest with the configuration in env (default os.environ)."""
-    dry_run = "--dry-run" in sys.argv
-    init_mode = "--init" in sys.argv
+def parse_args(argv):
+    """The command-line flags; argparse exits 2 on an unknown one, so a typo
+    can't send a digest meant as a dry run."""
+    parser = argparse.ArgumentParser(
+        prog="thelounge-digest",
+        description="Send a digest of The Lounge's IRC logs through Apprise; configured with environment variables.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--init", action="store_true", help="set every channel's cursor to its newest message and send nothing"
+    )
+    mode.add_argument("--dry-run", action="store_true", help="print the digest without sending it or saving the cursor")
+    return parser.parse_args(argv)
+
+
+def main(argv=None, env=None):
+    """Run the digest with the flags in argv and the configuration in env
+    (default sys.argv[1:] and os.environ)."""
+    args = parse_args(argv)
+    dry_run, init_mode = args.dry_run, args.init
 
     # --- Parse configuration ---
     try:

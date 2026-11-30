@@ -6,7 +6,6 @@ import io
 import json
 import os
 import sqlite3
-import sys
 import tempfile
 import threading
 import unittest
@@ -948,8 +947,7 @@ class TestMain(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run(self, *args, **env):
-        with mock.patch.object(sys, "argv", ["digest.py", *args]):
-            digest.main({**self.env, **env})
+        digest.main(list(args), {**self.env, **env})
 
     def _cursor(self):
         with open(self.cursor_path) as f:
@@ -1002,6 +1000,18 @@ class TestMain(unittest.TestCase):
             self._run("--init")
         post.assert_not_called()
         self.assertEqual(self._cursor(), {"Net/#one": 1, "Net/#two": 3, "Other/#other": 4})
+
+    def test_unknown_flag_sends_nothing(self):
+        with mock.patch.object(digest, "post_to_apprise") as post, self.assertRaises(SystemExit) as cm:
+            self._run("--dryrun")
+        self.assertEqual(cm.exception.code, 2)
+        post.assert_not_called()
+
+    def test_init_and_dry_run_exclude_each_other(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run("--init", "--dry-run")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(self.cursor_path))
 
     def test_nothing_new_exits_cleanly(self):
         os.makedirs(os.path.dirname(self.cursor_path))

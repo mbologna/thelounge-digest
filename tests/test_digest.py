@@ -974,6 +974,30 @@ class TestMain(unittest.TestCase):
         titles = [c.args[1] for c in post.call_args_list]
         self.assertEqual(titles[:2], ["The Lounge Digest (1/2)", "The Lounge Digest (2/2)"])
 
+    def test_trending_links_follow_in_the_digest_order(self):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            for i, (channel, url) in enumerate(
+                [("#one", "https://z.example"), ("#two", "https://z.example"), ("#other", "https://z.example")]
+            ):
+                conn.execute(
+                    "INSERT INTO messages VALUES (?, ?, ?, ?, 'message', ?)",
+                    (
+                        10 + i,
+                        "u-9" if channel == "#other" else "u-1",
+                        channel,
+                        int(datetime.now().timestamp() * 1000),
+                        json.dumps({"from": {"nick": "zed"}, "text": url}),
+                    ),
+                )
+            conn.commit()
+        with mock.patch.object(digest, "post_to_apprise", return_value=True) as post:
+            self._run()
+        previews = [c.args[2] for c in post.call_args_list if c.args[1] == "Trending link"]
+        self.assertEqual(len(previews), 2)
+        self.assertIn("https://z.example", previews[0])  # three channels before two
+        section = post.call_args_list[0].args[2].split("Trending links")[1]
+        self.assertLess(section.index("https://z.example"), section.index("https://example.com/a"))
+
     def test_failed_delivery_exits_and_keeps_cursor(self):
         with mock.patch.object(digest, "post_to_apprise", return_value=False), self.assertRaises(SystemExit) as cm:
             self._run()

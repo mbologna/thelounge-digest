@@ -412,11 +412,17 @@ def format_link(url):
     return f'<a href="{escaped}">{escaped}</a>'
 
 
+def sorted_trending(trending_urls):
+    """The (url, channel_keys) pairs of {url: {channel_keys}}, the links shared
+    in the most channels first, then by URL."""
+    return sorted(trending_urls.items(), key=lambda item: (-len(item[1]), item[0]))
+
+
 def format_trending_section(trending_urls):
-    """Format the "Trending links" section from {url: {channel_keys}}, the
-    links shared in the most channels first."""
+    """Format the "Trending links" section from {url: {channel_keys}}, in
+    sorted_trending() order."""
     lines = ["<b>🔗 Trending links</b>"]
-    for url, chans in sorted(trending_urls.items(), key=lambda item: (-len(item[1]), item[0])):
+    for url, chans in sorted_trending(trending_urls):
         chan_names = html_module.escape(", ".join(sorted(chans)))
         lines.append(f"• {format_link(url)} · <i>{len(chans)} channels: {chan_names}</i>")
     return "\n".join(lines)
@@ -799,7 +805,7 @@ def main(argv=None, env=None):
                 print("Error: failed to deliver digest", file=sys.stderr)
                 sys.exit(1)
 
-        for url, chans in trending_urls.items():
+        for url, chans in sorted_trending(trending_urls):
             time.sleep(config.post_delay_seconds)
             chan_names = ", ".join(sorted(chans))
             preview_body = f"{format_link(url)}\n<i>({html_module.escape(chan_names)})</i>"

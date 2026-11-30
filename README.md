@@ -117,10 +117,6 @@ because the cursor is written to a temporary file there and renamed;
 `--user` picks another user. With a read-only root filesystem, mount a
 writable `/tmp` for the snapshot.
 
-Images up to 2.1.0 ran `python /app/digest.py`. Later images keep a small
-script at that path that runs the same code, so a deployment that still
-calls it works; switch it to `thelounge-digest`, as the shim will be removed.
-
 ## Development
 
 The project uses [uv](https://docs.astral.sh/uv/) and Python 3.15, the

@@ -9,8 +9,6 @@ Scheduled IRC digests for TheLounge: reads its SQLite logs and sends nick-colour
   image's entry point. Configuration is environment variables only (the
   README lists them), read by `load_config()` when `main()` runs, never at
   import: functions take the settings they need as arguments.
-- `compat/digest.py`: transitional `python /app/digest.py` shim for
-  deployments written before the src/ layout; remove when unused.
 - `tests/`: pytest. Keep I/O out of the logic so it tests without mocks.
 - `Dockerfile`: two stages, `uv sync --locked` into `/opt/venv`, then a
   runtime without pip.

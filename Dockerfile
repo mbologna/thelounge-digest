@@ -45,11 +45,6 @@ RUN /usr/local/bin/python3 -m pip uninstall -y --root-user-action=ignore pip \
 # hadolint ignore=DL3018
 RUN apk upgrade --no-cache \
     && apk add --no-cache tzdata
-# Transitional: deployments written before the src/ layout still run
-# `python /app/digest.py`; compat/ runs the package's module for them.
-# Remove both lines once they call thelounge-digest.
-WORKDIR /app
-COPY compat/digest.py ./
 # The Lounge's own UID in its official image, so the read-only mount of its
 # home is readable; /data (the cursor) must be writable by it. Snapshots go
 # to /tmp.

@@ -14,6 +14,7 @@ TheLounge SQLite schema (logs/<user>.sqlite3):
   so that identically-named channels on different networks stay separate.
 """
 
+import argparse
 import html as html_module
 import json
 import os
@@ -23,6 +24,8 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 
 import apprise
@@ -31,41 +34,86 @@ import apprise
 # Configuration from environment variables
 # ---------------------------------------------------------------------------
 
-DIGEST_CHANNELS = os.environ.get("DIGEST_CHANNELS", "")
-DIGEST_KEYWORDS = os.environ.get("DIGEST_KEYWORDS", "")
-DIGEST_BOTS = {n.strip() for n in os.environ.get("DIGEST_BOTS", "").split(",") if n.strip()}
-APPRISE_URL = os.environ.get("APPRISE_URL", "")
-# The Lounge user whose files are read, from The Lounge's home mounted on
-# /thelounge; THELOUNGE_DB and THELOUNGE_USERS_JSON override either path.
-THELOUNGE_USER = os.environ.get("THELOUNGE_USER", "")
-THELOUNGE_DB = os.environ.get("THELOUNGE_DB") or (f"/thelounge/logs/{THELOUNGE_USER}.sqlite3" if THELOUNGE_USER else "")
-THELOUNGE_USERS_JSON = os.environ.get("THELOUNGE_USERS_JSON") or (
-    f"/thelounge/users/{THELOUNGE_USER}.json" if THELOUNGE_USER else ""
-)
-CURSOR_FILE = os.environ.get("CURSOR_FILE", "/data/cursor.json")
-try:
-    DIGEST_LOOKBACK_HOURS = int(os.environ.get("DIGEST_LOOKBACK_HOURS", "24"))
-except ValueError:
-    print("Error: DIGEST_LOOKBACK_HOURS must be an integer", file=sys.stderr)
-    sys.exit(1)
-if DIGEST_LOOKBACK_HOURS <= 0:
-    # A zero/negative window pushes the lookback floor to now-or-later,
-    # silently excluding every message and making the digest look "empty"
-    # with no error — fail loudly instead.
-    print("Error: DIGEST_LOOKBACK_HOURS must be a positive integer", file=sys.stderr)
-    sys.exit(1)
-try:
-    # Delay between consecutive Apprise POSTs, so a large digest (many chunks)
-    # doesn't trip Telegram's flood control mid-batch.
-    APPRISE_POST_DELAY_SECONDS = float(os.environ.get("APPRISE_POST_DELAY_SECONDS", "1.5"))
-except ValueError:
-    print("Error: APPRISE_POST_DELAY_SECONDS must be a number", file=sys.stderr)
-    sys.exit(1)
+
+class ConfigError(ValueError):
+    """A missing or invalid setting: main() prints it and exits 1."""
 
 
-def load_network_uuids():
+@dataclass(frozen=True)
+class Config:
+    """The run's settings, read from the environment by load_config()."""
+
+    channels: list[tuple[str, str]]  # (network, channel) pairs
+    keywords: list[str]
+    bots: frozenset[str]
+    apprise_url: str
+    db: str
+    users_json: str
+    cursor_file: str
+    lookback_hours: int
+    post_delay_seconds: float
+
+
+def _split_list(value):
+    """The non-empty, stripped items of a comma-separated list."""
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def load_config(env):
+    """Read the configuration from env (os.environ), raising ConfigError."""
+    if not env.get("DIGEST_CHANNELS"):
+        raise ConfigError("DIGEST_CHANNELS is not set")
+    # "Network/#channel,Network2/#channel2"
+    channels = []
+    for pair in _split_list(env["DIGEST_CHANNELS"]):
+        if "/" not in pair:
+            print(f"Warning: skipping malformed channel pair: {pair!r}", file=sys.stderr)
+            continue
+        network, channel = pair.split("/", 1)
+        channels.append((network.strip(), channel.strip()))
+    if not channels:
+        raise ConfigError("no valid channel pairs found in DIGEST_CHANNELS")
+
+    # The Lounge user whose files are read, from The Lounge's home mounted on
+    # /thelounge; THELOUNGE_DB and THELOUNGE_USERS_JSON override either path.
+    user = env.get("THELOUNGE_USER", "")
+    db = env.get("THELOUNGE_DB") or (f"/thelounge/logs/{user}.sqlite3" if user else "")
+    users_json = env.get("THELOUNGE_USERS_JSON") or (f"/thelounge/users/{user}.json" if user else "")
+    if not db or not users_json:
+        raise ConfigError("set THELOUNGE_USER (or THELOUNGE_DB and THELOUNGE_USERS_JSON)")
+
+    try:
+        lookback_hours = int(env.get("DIGEST_LOOKBACK_HOURS", "24"))
+    except ValueError:
+        raise ConfigError("DIGEST_LOOKBACK_HOURS must be an integer") from None
+    if lookback_hours <= 0:
+        # A zero/negative window pushes the lookback floor to now-or-later,
+        # silently excluding every message and making the digest look "empty"
+        # with no error — fail loudly instead.
+        raise ConfigError("DIGEST_LOOKBACK_HOURS must be a positive integer")
+    try:
+        # Delay between consecutive Apprise POSTs, so a large digest (many chunks)
+        # doesn't trip Telegram's flood control mid-batch.
+        post_delay_seconds = float(env.get("APPRISE_POST_DELAY_SECONDS", "1.5"))
+    except ValueError:
+        raise ConfigError("APPRISE_POST_DELAY_SECONDS must be a number") from None
+
+    return Config(
+        channels=channels,
+        keywords=_split_list(env.get("DIGEST_KEYWORDS", "")),
+        bots=frozenset(_split_list(env.get("DIGEST_BOTS", ""))),
+        apprise_url=env.get("APPRISE_URL", ""),
+        db=db,
+        users_json=users_json,
+        cursor_file=env.get("CURSOR_FILE", "/data/cursor.json"),
+        lookback_hours=lookback_hours,
+        post_delay_seconds=post_delay_seconds,
+    )
+
+
+def load_network_uuids(path):
     """
-    Read users/<user>.json and return a dict mapping network name → UUID.
+    Read users/<user>.json (path) and return a dict mapping network name → UUID.
 
     TheLounge stores messages with the UUID in the `network` column, not the
     human-readable name. We need this mapping to filter by (uuid, channel)
@@ -73,35 +121,35 @@ def load_network_uuids():
     AND on OFTC) stay separate.
     """
     try:
-        with open(THELOUNGE_USERS_JSON) as f:
+        with open(path) as f:
             data = json.load(f)
         return {n["name"]: n["uuid"] for n in data.get("networks", []) if "uuid" in n}
     except (OSError, json.JSONDecodeError, KeyError) as e:
-        print(f"Warning: could not read network UUIDs from {THELOUNGE_USERS_JSON}: {e}", file=sys.stderr)
+        print(f"Warning: could not read network UUIDs from {path}: {e}", file=sys.stderr)
         return {}
 
 
-def load_cursor():
-    """Load cursor dict from CURSOR_FILE, return {} if missing or invalid."""
-    if os.path.exists(CURSOR_FILE):
+def load_cursor(path):
+    """Load the cursor dict from path, return {} if missing or invalid."""
+    if os.path.exists(path):
         try:
-            with open(CURSOR_FILE) as f:
+            with open(path) as f:
                 return json.load(f)
         except (json.JSONDecodeError, OSError) as e:
-            print(f"Warning: could not read cursor file {CURSOR_FILE}: {e}", file=sys.stderr)
+            print(f"Warning: could not read cursor file {path}: {e}", file=sys.stderr)
     return {}
 
 
-def save_cursor(cursor):
-    """Atomically save cursor dict to CURSOR_FILE."""
-    cursor_dir = os.path.dirname(CURSOR_FILE) or "."
+def save_cursor(path, cursor):
+    """Atomically save the cursor dict to path."""
+    cursor_dir = os.path.dirname(path) or "."
     os.makedirs(cursor_dir, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=cursor_dir, prefix=".cursor_tmp_")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(cursor, f)
-        os.rename(tmp_path, CURSOR_FILE)
-        print(f"Cursor saved to {CURSOR_FILE}")
+        os.rename(tmp_path, path)
+        print(f"Cursor saved to {path}")
     except Exception as e:
         try:
             os.unlink(tmp_path)
@@ -124,16 +172,29 @@ def snapshot_db(src_path):
     """
     fd, snap_path = tempfile.mkstemp(prefix="thelounge-snapshot-", suffix=".sqlite3")
     os.close(fd)
-    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30)
     try:
-        dst = sqlite3.connect(snap_path)
-        try:
+        with (
+            closing(sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30)) as src,
+            closing(sqlite3.connect(snap_path)) as dst,
+        ):
             src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    except BaseException:
+        os.unlink(snap_path)
+        raise
     return snap_path
+
+
+# The message types a digest shows; the cursor moves only past these.
+_DIGEST_TYPES = "type IN ('message','notice','action','topic','kick')"
+
+
+def _channel_filter(channel, network_uuid):
+    """The WHERE condition and parameters selecting a channel's digest messages:
+    on (network, channel) when the network UUID is known, else on the channel
+    name alone."""
+    if network_uuid:
+        return f"network=? AND channel=? AND {_DIGEST_TYPES}", (network_uuid, channel)
+    return f"channel=? AND {_DIGEST_TYPES}", (channel,)
 
 
 def fetch_messages(conn, channel, last_id, network_uuid=None, since_ms=0):
@@ -152,25 +213,13 @@ def fetch_messages(conn, channel, last_id, network_uuid=None, since_ms=0):
     A kick keeps the kicked nick (msg.target, a user object) as "kicked"; its
     text is the kick reason.
     """
-    if network_uuid:
-        query = (
-            "SELECT id, time, type, channel, msg "
-            "FROM messages "
-            "WHERE network=? AND channel=? AND type IN ('message','notice','action','topic','kick') "
-            "AND id > ? AND time > ? "
-            "ORDER BY id ASC"
-        )
-        cursor = conn.execute(query, (network_uuid, channel, last_id, since_ms))
-    else:
-        query = (
-            "SELECT id, time, type, channel, msg "
-            "FROM messages "
-            "WHERE channel=? AND type IN ('message','notice','action','topic','kick') "
-            "AND id > ? AND time > ? "
-            "ORDER BY id ASC"
-        )
-        cursor = conn.execute(query, (channel, last_id, since_ms))
-    rows = cursor.fetchall()
+    where, params = _channel_filter(channel, network_uuid)
+    # nosec B608 below: the SQL is constant, the values are parameters.
+    rows = conn.execute(
+        f"SELECT id, time, type, channel, msg FROM messages WHERE {where} "  # nosec B608
+        "AND id > ? AND time > ? ORDER BY id ASC",
+        (*params, last_id, since_ms),
+    ).fetchall()
     result = []
     for row in rows:
         try:
@@ -201,24 +250,20 @@ def max_id_after(conn, channel, last_id, network_uuid=None):
     the current head in one run instead of re-scanning a growing backlog
     (and re-chunking it into an ever-larger digest) every run.
     """
-    if network_uuid:
-        row = conn.execute(
-            "SELECT MAX(id) FROM messages WHERE network=? AND channel=? "
-            "AND type IN ('message','notice','action','topic','kick') AND id > ?",
-            (network_uuid, channel, last_id),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT MAX(id) FROM messages WHERE channel=? "
-            "AND type IN ('message','notice','action','topic','kick') AND id > ?",
-            (channel, last_id),
-        ).fetchone()
-    return row[0]
+    where, params = _channel_filter(channel, network_uuid)
+    return conn.execute(
+        f"SELECT MAX(id) FROM messages WHERE {where} AND id > ?",  # nosec B608 - constant SQL
+        (*params, last_id),
+    ).fetchone()[0]
+
+
+# One capture group, so split() leaves the URLs at the odd indexes.
+_URL_RE = re.compile(r"(https?://\S+)")
 
 
 def extract_urls(text):
     """Extract all http/https URLs from a string."""
-    return [u.rstrip(".,;:!?)\"'") for u in re.findall(r"https?://\S+", text)]
+    return [u.rstrip(".,;:!?)\"'") for u in _URL_RE.findall(text)]
 
 
 def format_time(time_ms):
@@ -288,21 +333,21 @@ def strip_irc_formatting(text):
     return _IRC_CTRL.sub("", text)
 
 
-def nick_color(nick):
-    """Return the emoji for nick, mirroring TheLounge's color-1…32 assignment.
+def nick_color_index(nick):
+    """The index into _NICK_COLORS of nick's colour, mirroring TheLounge's color-1…32.
 
     TheLounge: 1 + (sum_of_charCodes % 32)  (client/js/helpers/colorClass.ts)
     Python:    sum(ord(c) for c in nick) % 32  → index into _NICK_COLORS
     For ASCII nicks (standard IRC), ord() == charCodeAt() exactly.
     """
-    return _NICK_COLORS[sum(ord(c) for c in nick) % 32]
+    return sum(ord(c) for c in nick) % len(_NICK_COLORS)
 
 
-def build_nick_colors(channel_pairs, channel_messages):
+def build_nick_colors(channel_pairs, channel_messages, bots):
     """Build nick→emoji map for all non-bot nicks seen across channels.
 
     Each nick prefers the emoji given by its TheLounge-parity hash
-    (nick_color), but if that slot is already taken by another nick in this
+    (nick_color_index), but if that slot is already taken by another nick in this
     digest, the next free slot in _NICK_COLORS is used instead so that no two
     nicks share an emoji (unless there are more than 32 distinct nicks).
     """
@@ -312,9 +357,9 @@ def build_nick_colors(channel_pairs, channel_messages):
     for network, channel in channel_pairs:
         for msg in channel_messages.get(f"{network}/{channel}", []):
             nick = msg["nick"]
-            if nick in colors or nick in DIGEST_BOTS:
+            if nick in colors or nick in bots:
                 continue
-            preferred = sum(ord(c) for c in nick) % palette_size
+            preferred = nick_color_index(nick)
             index = preferred
             for _ in range(palette_size):
                 if index not in used_indices:
@@ -327,18 +372,18 @@ def build_nick_colors(channel_pairs, channel_messages):
     return colors
 
 
-def find_trending_urls(channel_messages, min_channels=2):
+def find_trending_urls(channel_messages, bots, min_channels=2):
     """
     Return {url: {channel_keys}} for URLs seen in >=min_channels channels.
 
-    Excludes own messages and bot accounts (DIGEST_BOTS): a link posted by a
+    Excludes own messages and bot accounts (bots, DIGEST_BOTS): a link posted by a
     bot into several channels (e.g. a now-playing/relay bot) isn't organic
     cross-channel interest, just the same bot posting in both.
     """
     url_channels = {}
     for key, msgs in channel_messages.items():
         for msg in msgs:
-            if msg["self"] or msg["nick"] in DIGEST_BOTS:
+            if msg["self"] or msg["nick"] in bots:
                 continue
             for url in extract_urls(msg["text"]):
                 url_channels.setdefault(url, set()).add(key)
@@ -372,11 +417,17 @@ def format_link(url):
     return f'<a href="{escaped}">{escaped}</a>'
 
 
+def sorted_trending(trending_urls):
+    """The (url, channel_keys) pairs of {url: {channel_keys}}, the links shared
+    in the most channels first, then by URL."""
+    return sorted(trending_urls.items(), key=lambda item: (-len(item[1]), item[0]))
+
+
 def format_trending_section(trending_urls):
-    """Format the "Trending links" section from {url: {channel_keys}}, the
-    links shared in the most channels first."""
+    """Format the "Trending links" section from {url: {channel_keys}}, in
+    sorted_trending() order."""
     lines = ["<b>🔗 Trending links</b>"]
-    for url, chans in sorted(trending_urls.items(), key=lambda item: (-len(item[1]), item[0])):
+    for url, chans in sorted_trending(trending_urls):
         chan_names = html_module.escape(", ".join(sorted(chans)))
         lines.append(f"• {format_link(url)} · <i>{len(chans)} channels: {chan_names}</i>")
     return "\n".join(lines)
@@ -411,8 +462,14 @@ def keyword_pattern(keywords):
     return re.compile(f"{_KW_BEFORE}({alternatives}){_KW_AFTER}", re.IGNORECASE)
 
 
+def has_keyword(text, pattern):
+    """Whether keyword_pattern()'s pattern matches text outside its URLs."""
+    return any(pattern.search(piece) for piece in _URL_RE.split(text)[::2])
+
+
 def highlight_keywords(text, keywords):
-    """HTML-escape text, bolding each whole-word keyword match (case-insensitive).
+    """HTML-escape text, bolding each whole-word keyword match (case-insensitive)
+    outside URLs: "rust" in https://rust-lang.org is part of the address.
 
     Matches are found in the raw text and every piece is escaped on its own, so
     a keyword can never match inside an entity (&amp;) or inside the <b> added
@@ -420,13 +477,17 @@ def highlight_keywords(text, keywords):
     the whole digest.
     """
     pattern = keyword_pattern(keywords)
-    if pattern is None:
-        return html_module.escape(text)
-    # split() with one capture group: the odd pieces are the matches.
-    return "".join(
-        f"<b>{html_module.escape(piece)}</b>" if i % 2 else html_module.escape(piece)
-        for i, piece in enumerate(pattern.split(text))
-    )
+    pieces = []
+    for i, part in enumerate(_URL_RE.split(text)):
+        if i % 2 or pattern is None:
+            pieces.append(html_module.escape(part))
+            continue
+        # split() with one capture group: the odd pieces are the matches.
+        pieces.extend(
+            f"<b>{html_module.escape(piece)}</b>" if j % 2 else html_module.escape(piece)
+            for j, piece in enumerate(pattern.split(part))
+        )
+    return "".join(pieces)
 
 
 def _append_group_body(lines, group, italic):
@@ -439,7 +500,7 @@ def _append_group_body(lines, group, italic):
         lines.append(f"<i>{text}</i>" if italic else text)
 
 
-def format_channel_section(network, channel, messages, nick_colors):
+def format_channel_section(network, channel, messages, nick_colors, bots):
     """Format a channel's messages into an HTML section."""
     count = len(messages)
     span = format_span(min(m["time"] for m in messages), max(m["time"] for m in messages))
@@ -464,7 +525,7 @@ def format_channel_section(network, channel, messages, nick_colors):
         nick = html_module.escape(first["nick"])
         time_str = format_time(first["time"])
 
-        is_bot = first["nick"] in DIGEST_BOTS
+        is_bot = first["nick"] in bots
         avatar = nick_colors.get(first["nick"], "⚪")
         if first["type"] == "topic":
             for msg in group:
@@ -599,57 +660,54 @@ def post_to_apprise(url, title, body):
     return bool(notifier.notify(title=title, body=body, notify_type="info", body_format="html", tag="digest"))
 
 
-def main():
-    dry_run = "--dry-run" in sys.argv
-    init_mode = "--init" in sys.argv
+def parse_args(argv):
+    """The command-line flags; argparse exits 2 on an unknown one, so a typo
+    can't send a digest meant as a dry run."""
+    parser = argparse.ArgumentParser(
+        prog="thelounge-digest",
+        description="Send a digest of The Lounge's IRC logs through Apprise; configured with environment variables.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--init", action="store_true", help="set every channel's cursor to its newest message and send nothing"
+    )
+    mode.add_argument("--dry-run", action="store_true", help="print the digest without sending it or saving the cursor")
+    return parser.parse_args(argv)
+
+
+def main(argv=None, env=None):
+    """Run the digest with the flags in argv and the configuration in env
+    (default sys.argv[1:] and os.environ)."""
+    args = parse_args(argv)
+    dry_run, init_mode = args.dry_run, args.init
 
     # --- Parse configuration ---
-    if not DIGEST_CHANNELS:
-        print("Error: DIGEST_CHANNELS is not set", file=sys.stderr)
+    try:
+        config = load_config(os.environ if env is None else env)
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    if not THELOUNGE_DB or not THELOUNGE_USERS_JSON:
-        print("Error: set THELOUNGE_USER (or THELOUNGE_DB and THELOUNGE_USERS_JSON)", file=sys.stderr)
-        sys.exit(1)
-    if not APPRISE_URL and not init_mode and not dry_run:
+    if not config.apprise_url and not init_mode and not dry_run:
         print("Error: APPRISE_URL is not set", file=sys.stderr)
         sys.exit(1)
-
-    # Parse channels: "Network/#channel,Network2/#channel2"
-    channel_pairs = []
-    for pair in DIGEST_CHANNELS.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if "/" not in pair:
-            print(f"Warning: skipping malformed channel pair: {pair!r}", file=sys.stderr)
-            continue
-        network, channel = pair.split("/", 1)
-        channel_pairs.append((network.strip(), channel.strip()))
-
-    if not channel_pairs:
-        print("Error: no valid channel pairs found in DIGEST_CHANNELS", file=sys.stderr)
-        sys.exit(1)
-
+    channel_pairs, keywords = config.channels, config.keywords
     print(f"Configured channels: {channel_pairs}")
-
-    # Parse keywords
-    keywords = [k.strip() for k in DIGEST_KEYWORDS.split(",") if k.strip()] if DIGEST_KEYWORDS else []
     print(f"Keywords: {keywords}")
 
     # --- Load network UUID map ---
-    network_uuids = load_network_uuids()
+    network_uuids = load_network_uuids(config.users_json)
     print(f"Network UUIDs loaded: {list(network_uuids.keys())}")
 
     # --- Load cursor ---
-    cursor = load_cursor()
+    cursor = load_cursor(config.cursor_file)
     print(f"Loaded cursor: {cursor}")
 
     # --- Snapshot DB and open the snapshot read-only ---
-    print(f"Snapshotting database: {THELOUNGE_DB}")
+    print(f"Snapshotting database: {config.db}")
     try:
-        snap_path = snapshot_db(THELOUNGE_DB)
+        snap_path = snapshot_db(config.db)
     except sqlite3.OperationalError as e:
-        print(f"Error: cannot snapshot database {THELOUNGE_DB}: {e}", file=sys.stderr)
+        print(f"Error: cannot snapshot database {config.db}: {e}", file=sys.stderr)
         sys.exit(1)
     print(f"Snapshot ready: {snap_path}")
     conn = sqlite3.connect(f"file:{snap_path}?mode=ro", uri=True)
@@ -662,21 +720,10 @@ def main():
             print("Init mode: setting cursor to current head for all channels.")
             for network, channel in channel_pairs:
                 key = f"{network}/{channel}"
-                uuid = network_uuids.get(network)
-                if uuid:
-                    row = conn.execute(
-                        "SELECT MAX(id) FROM messages WHERE network=? AND channel=?",
-                        (uuid, channel),
-                    ).fetchone()
-                else:
-                    row = conn.execute(
-                        "SELECT MAX(id) FROM messages WHERE channel=?",
-                        (channel,),
-                    ).fetchone()
-                max_id = row[0] or 0
+                max_id = max_id_after(conn, channel, 0, network_uuid=network_uuids.get(network)) or 0
                 new_cursor[key] = max_id
                 print(f"  {key}: cursor → {max_id}")
-            save_cursor(new_cursor)
+            save_cursor(config.cursor_file, new_cursor)
             print("Done. Next run will start from current position.")
             return
 
@@ -689,7 +736,7 @@ def main():
         # behind because past runs kept failing to deliver (e.g. hit Apprise/
         # Telegram flood limits mid-batch). Anything older than the window is
         # silently skipped and the cursor still advances past it below.
-        _lookback_ms = int(datetime.now().timestamp() * 1000) - DIGEST_LOOKBACK_HOURS * 3600 * 1000
+        _lookback_ms = int(datetime.now().timestamp() * 1000) - config.lookback_hours * 3600 * 1000
 
         for network, channel in channel_pairs:
             key = f"{network}/{channel}"
@@ -701,7 +748,7 @@ def main():
                     file=sys.stderr,
                 )
             print(
-                f"Fetching {key} (channel={channel!r}, uuid={uuid}) since id={last_id}, lookback {DIGEST_LOOKBACK_HOURS}h ..."
+                f"Fetching {key} (channel={channel!r}, uuid={uuid}) since id={last_id}, lookback {config.lookback_hours}h ..."
             )
             msgs = fetch_messages(conn, channel, last_id, network_uuid=uuid, since_ms=_lookback_ms)
             print(f"  → {len(msgs)} new messages")
@@ -713,22 +760,26 @@ def main():
                 new_cursor[key] = ceiling_id
 
         # --- Link deduplication (trending) ---
-        trending_urls = find_trending_urls(channel_messages)
+        trending_urls = find_trending_urls(channel_messages, config.bots)
 
         # --- Keyword matching ---
         keyword_matches = []
         pattern = keyword_pattern(keywords)
         if pattern:
-            keyword_matches = [msg for msgs in channel_messages.values() for msg in msgs if pattern.search(msg["text"])]
+            keyword_matches = [
+                msg for msgs in channel_messages.values() for msg in msgs if has_keyword(msg["text"], pattern)
+            ]
 
         # --- Check if there's anything to report ---
-        total_messages = sum(len(msgs) for msgs in channel_messages.values())
-        if total_messages == 0 and not trending_urls and not keyword_matches:
+        if not any(channel_messages.values()):
             print("Nothing new, skipping")
+            # The cursor still moves past messages older than the lookback window.
+            if new_cursor != cursor and not dry_run:
+                save_cursor(config.cursor_file, new_cursor)
             sys.exit(0)
 
         # --- Format digest body ---
-        nick_colors = build_nick_colors(channel_pairs, channel_messages)
+        nick_colors = build_nick_colors(channel_pairs, channel_messages, config.bots)
         sections = []
 
         summary = format_summary_line(channel_messages, trending_urls, keyword_matches)
@@ -739,7 +790,7 @@ def main():
             key = f"{network}/{channel}"
             msgs = channel_messages.get(key, [])
             if msgs:
-                sections.append(format_channel_section(network, channel, msgs, nick_colors))
+                sections.append(format_channel_section(network, channel, msgs, nick_colors, config.bots))
 
         if trending_urls:
             sections.append(format_trending_section(trending_urls))
@@ -759,29 +810,28 @@ def main():
 
         # The digest, then one message per trending link, so each link is the
         # message's first and Telegram can preview it.
-        digest_url = APPRISE_URL
         body_chunks = chunk_sections(sections)
         for i, chunk in enumerate(body_chunks):
             if i > 0:
-                time.sleep(APPRISE_POST_DELAY_SECONDS)
+                time.sleep(config.post_delay_seconds)
             chunk_title = (
                 "The Lounge Digest" if len(body_chunks) == 1 else f"The Lounge Digest ({i + 1}/{len(body_chunks)})"
             )
-            success = post_to_apprise(digest_url, chunk_title, chunk)
+            success = post_to_apprise(config.apprise_url, chunk_title, chunk)
             if not success:
                 print("Error: failed to deliver digest", file=sys.stderr)
                 sys.exit(1)
 
-        for url, chans in trending_urls.items():
-            time.sleep(APPRISE_POST_DELAY_SECONDS)
+        for url, chans in sorted_trending(trending_urls):
+            time.sleep(config.post_delay_seconds)
             chan_names = ", ".join(sorted(chans))
             preview_body = f"{format_link(url)}\n<i>({html_module.escape(chan_names)})</i>"
-            preview_success = post_to_apprise(APPRISE_URL, "Trending link", preview_body)
+            preview_success = post_to_apprise(config.apprise_url, "Trending link", preview_body)
             if not preview_success:
                 print(f"Warning: failed to deliver trending link preview for {url}", file=sys.stderr)
 
         # --- Update cursor only on success ---
-        save_cursor(new_cursor)
+        save_cursor(config.cursor_file, new_cursor)
         print("Done.")
 
     finally:

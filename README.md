@@ -31,7 +31,8 @@ a schedule.
 4. Collects messages containing any of `DIGEST_KEYWORDS` as a whole word
    (case-insensitive, with the word boundaries of The Lounge's own custom
    highlights, so `go` matches "go!" but not "google") and highlights the
-   keyword in bold.
+   keyword in bold. Links don't count: `rust` doesn't match
+   `https://rust-lang.org`.
 5. Builds the digest: a one-line count of messages, channels, trending links
    and keyword matches when more than one channel has news, then one section
    per channel, then the trending links (those shared in the most channels
@@ -84,6 +85,9 @@ All settings are environment variables.
 - `--dry-run` builds the digest and prints it to stdout without sending it
   or saving the cursor.
 
+The two flags exclude each other, and an unknown flag is an error (exit
+status 2), so a mistyped `--dry-run` sends nothing. `--help` lists them.
+
 ## Running it
 
 The image is `ghcr.io/mbologna/thelounge-digest`, built for linux/amd64 and
@@ -113,10 +117,6 @@ directory must be writable by that user (`chown 1000:1000 /path/to/data`),
 because the cursor is written to a temporary file there and renamed;
 `--user` picks another user. With a read-only root filesystem, mount a
 writable `/tmp` for the snapshot.
-
-Images up to 2.1.0 ran `python /app/digest.py`. Later images keep a small
-script at that path that runs the same code, so a deployment that still
-calls it works; switch it to `thelounge-digest`, as the shim will be removed.
 
 ## Development
 

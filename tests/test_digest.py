@@ -2,30 +2,30 @@
 
 import html.parser
 import http.server
-import importlib
 import io
 import json
 import os
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import date, datetime, time
 from unittest import mock
 
-# The digest module reads env vars and opens files at import time only inside main(),
-# so a plain import is safe.
+# The digest module reads no environment variable and opens no file at import
+# time (main() does), so a plain import is safe.
 from thelounge_digest import digest
 
 
-def _make_db(rows):
-    """Return an in-memory SQLite connection pre-populated with message rows.
+def _make_db(test, rows):
+    """Return an in-memory SQLite connection pre-populated with message rows,
+    closed when test ends.
 
     rows: list of (id, network, channel, time_ms, type_, nick, text)
     """
     conn = sqlite3.connect(":memory:")
+    test.addCleanup(conn.close)
     conn.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY, network TEXT, channel TEXT, time INTEGER, type TEXT, msg TEXT)"
     )
@@ -54,7 +54,7 @@ class TestFetchMessages(unittest.TestCase):
         ]
 
     def test_since_ms_filters_old_messages(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         # Set since_ms between old and recent — should exclude id=1.
         cutoff = self._BASE_MS - 5_000_000
         msgs = digest.fetch_messages(conn, self._CHAN, 0, network_uuid=self._NET, since_ms=cutoff)
@@ -64,20 +64,17 @@ class TestFetchMessages(unittest.TestCase):
         self.assertIn(3, ids)
 
     def test_since_ms_zero_returns_all(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         msgs = digest.fetch_messages(conn, self._CHAN, 0, network_uuid=self._NET, since_ms=0)
         self.assertEqual(len(msgs), 3)
 
     def test_last_id_still_respected_with_since_ms(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         # last_id=1 + since_ms well in the past → only ids 2 and 3
         msgs = digest.fetch_messages(conn, self._CHAN, 1, network_uuid=self._NET, since_ms=0)
         ids = [m["id"] for m in msgs]
         self.assertNotIn(1, ids)
         self.assertIn(2, ids)
-
-    def test_lookback_hours_default_is_24(self):
-        self.assertEqual(digest.DIGEST_LOOKBACK_HOURS, 24)
 
 
 class TestMaxIdAfter(unittest.TestCase):
@@ -93,19 +90,19 @@ class TestMaxIdAfter(unittest.TestCase):
         ]
 
     def test_returns_highest_id_regardless_of_time(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 0, network_uuid=self._NET), 3)
 
     def test_respects_last_id_floor(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 2, network_uuid=self._NET), 3)
 
     def test_none_when_nothing_after_last_id(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertIsNone(digest.max_id_after(conn, self._CHAN, 3, network_uuid=self._NET))
 
     def test_falls_back_to_channel_only_without_uuid(self):
-        conn = _make_db(self._rows())
+        conn = _make_db(self, self._rows())
         self.assertEqual(digest.max_id_after(conn, self._CHAN, 0), 3)
 
 
@@ -177,32 +174,17 @@ class TestNickColor(unittest.TestCase):
     def test_palette_has_32_entries(self):
         self.assertEqual(len(digest._NICK_COLORS), 32)
 
-    def test_matches_thelounge_algorithm(self):
-        # TheLounge: 1 + (sum_of_charCodes % 32) → color-N (colorClass.ts)
-        # Our mapping: _NICK_COLORS[sum(ord) % 32]
-        for nick in ["alice", "bob", "Michele", "ChanServ", "foobar"]:
-            expected = digest._NICK_COLORS[sum(ord(c) for c in nick) % 32]
-            self.assertEqual(digest.nick_color(nick), expected)
-
-    def test_deterministic_across_all_32_slots(self):
-        # 32 nicks that cover all slots must each get a valid colour.
-        seen_colors = set()
-        for i in range(32):
-            # Craft a nick whose char-sum mod 32 == i.
-            # Single char with ord == i + 32 (printable range) works for i < 96.
-            nick = chr(i + 32) * 3  # e.g. "   " for i=0, "!!!" for i=1 …
-            color = digest.nick_color(nick)
-            self.assertIn(color, digest._NICK_COLORS)
-            seen_colors.add(color)
-        # All 32 slots produce valid (not necessarily unique) colours.
-        self.assertGreater(len(seen_colors), 0)
+    def test_matches_thelounge_color_classes(self):
+        # The Lounge's color-N is 1 + sum of char codes % 32: alice sums to 510.
+        self.assertEqual(digest.nick_color_index("alice"), 30)
+        self.assertEqual(digest.nick_color_index(" "), 0)
 
 
 class TestBuildNickColors(unittest.TestCase):
-    def _run(self, nicks):
+    def _run(self, nicks, bots=frozenset()):
         """Helper: build color map for a list of nicks via a fake channel."""
         channel_messages = {"Net/#ch": [{"nick": n} for n in nicks]}
-        return digest.build_nick_colors([("Net", "#ch")], channel_messages)
+        return digest.build_nick_colors([("Net", "#ch")], channel_messages, bots)
 
     def test_single_nick_gets_a_color(self):
         colors = self._run(["alice"])
@@ -246,18 +228,9 @@ class TestBuildNickColors(unittest.TestCase):
             self.assertIn(colors[nick], digest._NICK_COLORS)
 
     def test_bots_excluded(self):
-        import os
-
-        old = os.environ.get("DIGEST_BOTS", "")
-        try:
-            os.environ["DIGEST_BOTS"] = "botty"
-            importlib.reload(digest)
-            colors = self._run(["alice", "botty"])
-            self.assertNotIn("botty", colors)
-            self.assertIn("alice", colors)
-        finally:
-            os.environ["DIGEST_BOTS"] = old
-            importlib.reload(digest)
+        colors = self._run(["alice", "botty"], bots={"botty"})
+        self.assertNotIn("botty", colors)
+        self.assertIn("alice", colors)
 
 
 class TestChunkSections(unittest.TestCase):
@@ -476,10 +449,10 @@ class TestFormatChannelSection(unittest.TestCase):
             "self": self_,
         }
 
-    def _render(self, messages, nick_colors=None):
+    def _render(self, messages, nick_colors=None, bots=frozenset()):
         if nick_colors is None:
             nick_colors = {"alice": "🔴", "bob": "🟢"}
-        return digest.format_channel_section("Net", "#test", messages, nick_colors)
+        return digest.format_channel_section("Net", "#test", messages, nick_colors, bots)
 
     def test_regular_message_contains_nick_and_text(self):
         out = self._render([self._msg()])
@@ -562,33 +535,15 @@ class TestFormatChannelSection(unittest.TestCase):
         self.assertEqual(out.count("<code>"), 1)
 
     def test_bot_uses_robot_emoji_and_code_nick(self):
-        import os
-
-        old = os.environ.get("DIGEST_BOTS", "")
-        try:
-            os.environ["DIGEST_BOTS"] = "mybot"
-            importlib.reload(digest)
-            out = self._render([self._msg(nick="mybot", text="I am a bot")])
-            self.assertIn("🤖", out)
-            self.assertIn("<code>mybot</code>", out)
-            # Bot nick must NOT be bold
-            self.assertNotIn("<b>mybot</b>", out)
-        finally:
-            os.environ["DIGEST_BOTS"] = old
-            importlib.reload(digest)
+        out = self._render([self._msg(nick="mybot", text="I am a bot")], bots={"mybot"})
+        self.assertIn("🤖", out)
+        self.assertIn("<code>mybot</code>", out)
+        # Bot nick must NOT be bold
+        self.assertNotIn("<b>mybot</b>", out)
 
     def test_bot_body_is_italic(self):
-        import os
-
-        old = os.environ.get("DIGEST_BOTS", "")
-        try:
-            os.environ["DIGEST_BOTS"] = "mybot"
-            importlib.reload(digest)
-            out = self._render([self._msg(nick="mybot", text="bot output")])
-            self.assertIn("<i>bot output</i>", out)
-        finally:
-            os.environ["DIGEST_BOTS"] = old
-            importlib.reload(digest)
+        out = self._render([self._msg(nick="mybot", text="bot output")], bots={"mybot"})
+        self.assertIn("<i>bot output</i>", out)
 
 
 class _TagBalance(html.parser.HTMLParser):
@@ -704,6 +659,17 @@ class TestHighlightKeywords(unittest.TestCase):
         parser.feed(result)
         self.assertEqual(parser.stack, [])
 
+    def test_keyword_inside_a_url_is_not_highlighted(self):
+        self.assertEqual(
+            digest.highlight_keywords("kernel news https://kernel.org/kernel?q=a&b kernel", ["kernel"]),
+            "<b>kernel</b> news https://kernel.org/kernel?q=a&amp;b <b>kernel</b>",
+        )
+
+    def test_has_keyword_ignores_urls(self):
+        pattern = digest.keyword_pattern(["rust"])
+        self.assertFalse(digest.has_keyword("see https://rust-lang.org/learn", pattern))
+        self.assertTrue(digest.has_keyword("https://example.com is about rust", pattern))
+
     def test_longest_keyword_wins(self):
         self.assertEqual(digest.highlight_keywords("python3", ["python", "python3"]), "<b>python3</b>")
 
@@ -717,7 +683,7 @@ class TestFindTrendingUrls(unittest.TestCase):
             "Net/#a": [self._msg("alice", "see https://example.com/x")],
             "Net/#b": [self._msg("bob", "see https://example.com/x")],
         }
-        trending = digest.find_trending_urls(channel_messages)
+        trending = digest.find_trending_urls(channel_messages, set())
         self.assertIn("https://example.com/x", trending)
         self.assertEqual(trending["https://example.com/x"], {"Net/#a", "Net/#b"})
 
@@ -725,44 +691,30 @@ class TestFindTrendingUrls(unittest.TestCase):
         channel_messages = {
             "Net/#a": [self._msg("alice", "see https://example.com/x")],
         }
-        self.assertEqual(digest.find_trending_urls(channel_messages), {})
+        self.assertEqual(digest.find_trending_urls(channel_messages, set()), {})
 
     def test_own_messages_excluded(self):
         channel_messages = {
             "Net/#a": [self._msg("me", "https://example.com/x", self_=True)],
             "Net/#b": [self._msg("me", "https://example.com/x", self_=True)],
         }
-        self.assertEqual(digest.find_trending_urls(channel_messages), {})
+        self.assertEqual(digest.find_trending_urls(channel_messages, set()), {})
 
     def test_bot_cross_posts_not_counted_as_trending(self):
-        old = os.environ.get("DIGEST_BOTS", "")
-        try:
-            os.environ["DIGEST_BOTS"] = "relaybot"
-            importlib.reload(digest)
-            channel_messages = {
-                "Net/#a": [self._msg("relaybot", "now playing https://example.com/track")],
-                "Net/#b": [self._msg("relaybot", "now playing https://example.com/track")],
-            }
-            self.assertEqual(digest.find_trending_urls(channel_messages), {})
-        finally:
-            os.environ["DIGEST_BOTS"] = old
-            importlib.reload(digest)
+        channel_messages = {
+            "Net/#a": [self._msg("relaybot", "now playing https://example.com/track")],
+            "Net/#b": [self._msg("relaybot", "now playing https://example.com/track")],
+        }
+        self.assertEqual(digest.find_trending_urls(channel_messages, {"relaybot"}), {})
 
     def test_bot_and_human_mix_only_human_channel_counted(self):
         # Bot posts in #a, a human independently posts the same link in #b —
         # still only one qualifying (non-bot) channel, so not trending.
-        old = os.environ.get("DIGEST_BOTS", "")
-        try:
-            os.environ["DIGEST_BOTS"] = "relaybot"
-            importlib.reload(digest)
-            channel_messages = {
-                "Net/#a": [self._msg("relaybot", "https://example.com/track")],
-                "Net/#b": [self._msg("carol", "https://example.com/track")],
-            }
-            self.assertEqual(digest.find_trending_urls(channel_messages), {})
-        finally:
-            os.environ["DIGEST_BOTS"] = old
-            importlib.reload(digest)
+        channel_messages = {
+            "Net/#a": [self._msg("relaybot", "https://example.com/track")],
+            "Net/#b": [self._msg("carol", "https://example.com/track")],
+        }
+        self.assertEqual(digest.find_trending_urls(channel_messages, {"relaybot"}), {})
 
 
 class TestFormatSummaryLine(unittest.TestCase):
@@ -798,67 +750,73 @@ class TestFormatSummaryLine(unittest.TestCase):
         self.assertNotIn("1 keyword matches", summary)
 
 
-class TestLookbackHoursValidation(unittest.TestCase):
-    """DIGEST_LOOKBACK_HOURS is validated at module import time, so it must be
-    checked out-of-process to avoid leaving the shared `digest` module (used
-    by every other test in this file) in a half-reloaded state."""
+class TestLoadConfig(unittest.TestCase):
+    _BASE = {"DIGEST_CHANNELS": "Net/#chan", "THELOUNGE_USER": "alice"}
 
-    def _import_with_env(self, value):
-        env = dict(os.environ, DIGEST_LOOKBACK_HOURS=value, DIGEST_CHANNELS="Net/#chan")
-        return subprocess.run(
-            [sys.executable, "-c", "import thelounge_digest.digest"],
-            env=env,
-            capture_output=True,
-            text=True,
+    def _load(self, **env):
+        return digest.load_config({**self._BASE, **env})
+
+    def _error(self, **env):
+        with self.assertRaises(digest.ConfigError) as cm:
+            digest.load_config(env)
+        return str(cm.exception)
+
+    def test_defaults(self):
+        config = self._load()
+        self.assertEqual(config.channels, [("Net", "#chan")])
+        self.assertEqual((config.keywords, config.bots, config.apprise_url), ([], frozenset(), ""))
+        self.assertEqual(config.cursor_file, "/data/cursor.json")
+        self.assertEqual((config.lookback_hours, config.post_delay_seconds), (24, 1.5))
+
+    def test_lists_are_split_and_stripped(self):
+        config = self._load(
+            DIGEST_CHANNELS=" Libera/#a , Libera/##b,, OFTC/#c/d ",
+            DIGEST_KEYWORDS="kernel, rust ,",
+            DIGEST_BOTS="botty, relay",
         )
+        self.assertEqual(config.channels, [("Libera", "#a"), ("Libera", "##b"), ("OFTC", "#c/d")])
+        self.assertEqual(config.keywords, ["kernel", "rust"])
+        self.assertEqual(config.bots, {"botty", "relay"})
 
-    def test_zero_is_rejected(self):
-        result = self._import_with_env("0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must be a positive integer", result.stderr)
+    def test_malformed_pair_is_skipped(self):
+        with mock.patch("sys.stderr"):
+            config = self._load(DIGEST_CHANNELS="bogus, Net/#ok")
+        self.assertEqual(config.channels, [("Net", "#ok")])
 
-    def test_negative_is_rejected(self):
-        result = self._import_with_env("-5")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must be a positive integer", result.stderr)
+    def test_missing_channels_is_an_error(self):
+        self.assertIn("DIGEST_CHANNELS is not set", self._error(THELOUNGE_USER="alice"))
 
-    def test_positive_is_accepted(self):
-        result = self._import_with_env("48")
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-
-class TestTheLoungeUser(unittest.TestCase):
-    """The paths are read at import time, so each case imports out of process."""
-
-    def _paths(self, **env):
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("THELOUNGE_")}
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from thelounge_digest import digest as d; print(d.THELOUNGE_DB); print(d.THELOUNGE_USERS_JSON)",
-            ],
-            env={**clean, **env},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return result.stdout.splitlines()
+    def test_no_valid_channel_pair_is_an_error(self):
+        with mock.patch("sys.stderr"):
+            message = self._error(DIGEST_CHANNELS="bogus, ,", THELOUNGE_USER="alice")
+        self.assertIn("no valid channel pairs", message)
 
     def test_paths_derive_from_the_user(self):
+        config = self._load()
         self.assertEqual(
-            self._paths(THELOUNGE_USER="alice"),
-            ["/thelounge/logs/alice.sqlite3", "/thelounge/users/alice.json"],
+            (config.db, config.users_json), ("/thelounge/logs/alice.sqlite3", "/thelounge/users/alice.json")
         )
 
     def test_explicit_paths_win(self):
-        self.assertEqual(
-            self._paths(THELOUNGE_USER="alice", THELOUNGE_DB="/x.db"),
-            ["/x.db", "/thelounge/users/alice.json"],
-        )
+        config = self._load(THELOUNGE_DB="/x.db")
+        self.assertEqual((config.db, config.users_json), ("/x.db", "/thelounge/users/alice.json"))
 
-    def test_no_user_and_no_paths_leaves_them_empty(self):
-        self.assertEqual(self._paths(), ["", ""])
+    def test_explicit_paths_need_no_user(self):
+        config = digest.load_config({"DIGEST_CHANNELS": "Net/#c", "THELOUNGE_DB": "/x", "THELOUNGE_USERS_JSON": "/y"})
+        self.assertEqual((config.db, config.users_json), ("/x", "/y"))
+
+    def test_no_user_and_no_paths_is_an_error(self):
+        self.assertIn("set THELOUNGE_USER", self._error(DIGEST_CHANNELS="Net/#c"))
+
+    def test_lookback_hours(self):
+        self.assertEqual(self._load(DIGEST_LOOKBACK_HOURS="48").lookback_hours, 48)
+        for value, message in [("0", "positive"), ("-5", "positive"), ("x", "an integer")]:
+            with self.subTest(value=value):
+                self.assertIn(message, self._error(**self._BASE, DIGEST_LOOKBACK_HOURS=value))
+
+    def test_post_delay(self):
+        self.assertEqual(self._load(APPRISE_POST_DELAY_SECONDS="0").post_delay_seconds, 0)
+        self.assertIn("must be a number", self._error(**self._BASE, APPRISE_POST_DELAY_SECONDS="soon"))
 
 
 class TestSnapshotDb(unittest.TestCase):
@@ -884,11 +842,14 @@ class TestSnapshotDb(unittest.TestCase):
             finally:
                 os.unlink(snap_path)
 
-    def test_missing_db_raises(self):
+    def test_missing_db_raises_and_leaves_no_snapshot(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             missing = os.path.join(tmpdir, "does-not-exist.sqlite3")
-            with self.assertRaises(sqlite3.OperationalError):
+            snapshots = os.path.join(tmpdir, "tmp")
+            os.mkdir(snapshots)
+            with mock.patch.object(tempfile, "tempdir", snapshots), self.assertRaises(sqlite3.OperationalError):
                 digest.snapshot_db(missing)
+            self.assertEqual(os.listdir(snapshots), [])
 
 
 class TestNetworkUuids(unittest.TestCase):
@@ -897,24 +858,23 @@ class TestNetworkUuids(unittest.TestCase):
             path = os.path.join(tmpdir, "user.json")
             with open(path, "w") as f:
                 json.dump({"networks": [{"name": "Net", "uuid": "u-1"}, {"name": "NoUuid"}]}, f)
-            with mock.patch.object(digest, "THELOUNGE_USERS_JSON", path):
-                self.assertEqual(digest.load_network_uuids(), {"Net": "u-1"})
+            self.assertEqual(digest.load_network_uuids(path), {"Net": "u-1"})
 
     def test_unreadable_file_gives_empty_map(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             missing = os.path.join(tmpdir, "missing.json")
-            with mock.patch.object(digest, "THELOUNGE_USERS_JSON", missing), mock.patch("sys.stderr"):
-                self.assertEqual(digest.load_network_uuids(), {})
+            with mock.patch("sys.stderr"):
+                self.assertEqual(digest.load_network_uuids(missing), {})
 
 
 class TestCursor(unittest.TestCase):
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "sub", "cursor.json")
-            with mock.patch.object(digest, "CURSOR_FILE", path), mock.patch("sys.stdout"):
-                self.assertEqual(digest.load_cursor(), {})
-                digest.save_cursor({"Net/#chan": 7})
-                self.assertEqual(digest.load_cursor(), {"Net/#chan": 7})
+            with mock.patch("sys.stdout"):
+                self.assertEqual(digest.load_cursor(path), {})
+                digest.save_cursor(path, {"Net/#chan": 7})
+                self.assertEqual(digest.load_cursor(path), {"Net/#chan": 7})
             self.assertEqual(os.listdir(os.path.dirname(path)), ["cursor.json"])
 
     def test_invalid_json_gives_empty_cursor(self):
@@ -922,14 +882,14 @@ class TestCursor(unittest.TestCase):
             path = os.path.join(tmpdir, "cursor.json")
             with open(path, "w") as f:
                 f.write("{not json")
-            with mock.patch.object(digest, "CURSOR_FILE", path), mock.patch("sys.stderr"):
-                self.assertEqual(digest.load_cursor(), {})
+            with mock.patch("sys.stderr"):
+                self.assertEqual(digest.load_cursor(path), {})
 
     def test_failed_write_removes_temp_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "cursor.json")
-            with mock.patch.object(digest, "CURSOR_FILE", path), self.assertRaises(TypeError):
-                digest.save_cursor({"bad": object()})
+            with self.assertRaises(TypeError):
+                digest.save_cursor(path, {"bad": object()})
             self.assertEqual(os.listdir(tmpdir), [])
 
 
@@ -948,7 +908,7 @@ class TestFetchKick(unittest.TestCase):
 
 class TestFetchMessagesChannelOnly(unittest.TestCase):
     def test_without_uuid_filters_by_channel_and_skips_bad_json(self):
-        conn = _make_db([(1, "u-1", "#chan", 1000, "message", "alice", "hi")])
+        conn = _make_db(self, [(1, "u-1", "#chan", 1000, "message", "alice", "hi")])
         conn.execute("INSERT INTO messages VALUES (2, 'u-2', '#chan', 2000, 'message', 'not json')")
         with mock.patch("sys.stderr"):
             msgs = digest.fetch_messages(conn, "#chan", 0)
@@ -985,17 +945,16 @@ class TestMain(unittest.TestCase):
         )
         conn.commit()
         conn.close()
-        self._patches = [
-            mock.patch.object(digest, "THELOUNGE_DB", self.db_path),
-            mock.patch.object(digest, "THELOUNGE_USERS_JSON", self.users_path),
-            mock.patch.object(digest, "CURSOR_FILE", self.cursor_path),
-            mock.patch.object(digest, "DIGEST_CHANNELS", "Net/#one, Net/#two, Other/#other, bogus"),
-            mock.patch.object(digest, "DIGEST_KEYWORDS", "kernel"),
-            mock.patch.object(digest, "APPRISE_URL", "http://apprise.invalid/notify/x"),
-            mock.patch.object(digest, "APPRISE_POST_DELAY_SECONDS", 0),
-            mock.patch("sys.stdout"),
-            mock.patch("sys.stderr"),
-        ]
+        self.env = {
+            "THELOUNGE_DB": self.db_path,
+            "THELOUNGE_USERS_JSON": self.users_path,
+            "CURSOR_FILE": self.cursor_path,
+            "DIGEST_CHANNELS": "Net/#one, Net/#two, Other/#other, bogus",
+            "DIGEST_KEYWORDS": "kernel",
+            "APPRISE_URL": "http://apprise.invalid/notify/x",
+            "APPRISE_POST_DELAY_SECONDS": "0",
+        }
+        self._patches = [mock.patch("sys.stdout"), mock.patch("sys.stderr")]
         for p in self._patches:
             p.start()
 
@@ -1004,9 +963,8 @@ class TestMain(unittest.TestCase):
             p.stop()
         self._tmp.cleanup()
 
-    def _run(self, *args):
-        with mock.patch.object(sys, "argv", ["digest.py", *args]):
-            digest.main()
+    def _run(self, *args, **env):
+        digest.main(list(args), {**self.env, **env})
 
     def _cursor(self):
         with open(self.cursor_path) as f:
@@ -1020,7 +978,7 @@ class TestMain(unittest.TestCase):
         body = post.call_args_list[0].args[2]
         self.assertIn("Net/#one", body)
         self.assertIn("Keyword matches", body)
-        self.assertEqual({c.args[0] for c in post.call_args_list}, {digest.APPRISE_URL})
+        self.assertEqual({c.args[0] for c in post.call_args_list}, {self.env["APPRISE_URL"]})
         self.assertEqual(self._cursor(), {"Net/#one": 1, "Net/#two": 3, "Other/#other": 4})
 
     def test_large_digest_is_sent_in_numbered_chunks(self):
@@ -1031,6 +989,30 @@ class TestMain(unittest.TestCase):
             self._run()
         titles = [c.args[1] for c in post.call_args_list]
         self.assertEqual(titles[:2], ["The Lounge Digest (1/2)", "The Lounge Digest (2/2)"])
+
+    def test_trending_links_follow_in_the_digest_order(self):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            for i, (channel, url) in enumerate(
+                [("#one", "https://z.example"), ("#two", "https://z.example"), ("#other", "https://z.example")]
+            ):
+                conn.execute(
+                    "INSERT INTO messages VALUES (?, ?, ?, ?, 'message', ?)",
+                    (
+                        10 + i,
+                        "u-9" if channel == "#other" else "u-1",
+                        channel,
+                        int(datetime.now().timestamp() * 1000),
+                        json.dumps({"from": {"nick": "zed"}, "text": url}),
+                    ),
+                )
+            conn.commit()
+        with mock.patch.object(digest, "post_to_apprise", return_value=True) as post:
+            self._run()
+        previews = [c.args[2] for c in post.call_args_list if c.args[1] == "Trending link"]
+        self.assertEqual(len(previews), 2)
+        self.assertIn("https://z.example", previews[0])  # three channels before two
+        section = post.call_args_list[0].args[2].split("Trending links")[1]
+        self.assertLess(section.index("https://z.example"), section.index("https://example.com/a"))
 
     def test_failed_delivery_exits_and_keeps_cursor(self):
         with mock.patch.object(digest, "post_to_apprise", return_value=False), self.assertRaises(SystemExit) as cm:
@@ -1044,11 +1026,8 @@ class TestMain(unittest.TestCase):
         self.assertTrue(os.path.exists(self.cursor_path))
 
     def test_keywords_match_whole_words_only(self):
-        with (
-            mock.patch.object(digest, "DIGEST_KEYWORDS", "kern"),
-            mock.patch.object(digest, "post_to_apprise", return_value=True) as post,
-        ):
-            self._run()
+        with mock.patch.object(digest, "post_to_apprise", return_value=True) as post:
+            self._run(DIGEST_KEYWORDS="kern")
         self.assertNotIn("Keyword matches", post.call_args_list[0].args[2])
 
     def test_dry_run_sends_nothing(self):
@@ -1063,6 +1042,18 @@ class TestMain(unittest.TestCase):
         post.assert_not_called()
         self.assertEqual(self._cursor(), {"Net/#one": 1, "Net/#two": 3, "Other/#other": 4})
 
+    def test_unknown_flag_sends_nothing(self):
+        with mock.patch.object(digest, "post_to_apprise") as post, self.assertRaises(SystemExit) as cm:
+            self._run("--dryrun")
+        self.assertEqual(cm.exception.code, 2)
+        post.assert_not_called()
+
+    def test_init_and_dry_run_exclude_each_other(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run("--init", "--dry-run")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(self.cursor_path))
+
     def test_nothing_new_exits_cleanly(self):
         os.makedirs(os.path.dirname(self.cursor_path))
         with open(self.cursor_path, "w") as f:
@@ -1072,38 +1063,43 @@ class TestMain(unittest.TestCase):
         self.assertEqual(cm.exception.code, 0)
         post.assert_not_called()
 
-    def test_missing_channels_is_an_error(self):
-        with mock.patch.object(digest, "DIGEST_CHANNELS", ""), self.assertRaises(SystemExit) as cm:
-            self._run()
-        self.assertEqual(cm.exception.code, 1)
-
-    def test_no_valid_channel_pair_is_an_error(self):
-        with mock.patch.object(digest, "DIGEST_CHANNELS", "bogus, ,"), self.assertRaises(SystemExit) as cm:
-            self._run()
-        self.assertEqual(cm.exception.code, 1)
-
-    def test_missing_user_and_paths_is_an_error(self):
+    def test_invalid_configuration_is_an_error(self):
         with (
-            mock.patch.object(digest, "THELOUNGE_DB", ""),
-            mock.patch.object(digest, "THELOUNGE_USERS_JSON", ""),
             mock.patch("sys.stderr", new_callable=io.StringIO) as err,
             self.assertRaises(SystemExit) as cm,
         ):
-            self._run()
+            self._run(THELOUNGE_DB="", THELOUNGE_USERS_JSON="")
         self.assertEqual(cm.exception.code, 1)
-        self.assertIn("set THELOUNGE_USER", err.getvalue())
+        self.assertIn("Error: set THELOUNGE_USER", err.getvalue())
+
+    def test_cursor_moves_past_an_old_backlog_with_nothing_new(self):
+        os.makedirs(os.path.dirname(self.cursor_path))
+        with open(self.cursor_path, "w") as f:
+            json.dump({"Net/#one": 1, "Net/#two": 3, "Other/#other": 4}, f)
+        old_ms = int(datetime.now().timestamp() * 1000) - 48 * 3_600_000
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO messages VALUES (5, 'u-1', '#one', ?, 'message', ?)",
+                (old_ms, json.dumps({"from": {"nick": "eve"}, "text": "old"})),
+            )
+            conn.commit()
+        with mock.patch.object(digest, "post_to_apprise") as post, self.assertRaises(SystemExit) as cm:
+            self._run()
+        self.assertEqual(cm.exception.code, 0)
+        post.assert_not_called()
+        self.assertEqual(self._cursor()["Net/#one"], 5)
 
     def test_missing_apprise_url_is_an_error(self):
-        with mock.patch.object(digest, "APPRISE_URL", ""), self.assertRaises(SystemExit) as cm:
-            self._run()
+        with self.assertRaises(SystemExit) as cm:
+            self._run(APPRISE_URL="")
         self.assertEqual(cm.exception.code, 1)
 
+    def test_missing_apprise_url_is_fine_for_a_dry_run(self):
+        self._run("--dry-run", APPRISE_URL="")
+
     def test_unreadable_database_is_an_error(self):
-        with (
-            mock.patch.object(digest, "THELOUNGE_DB", self.db_path + ".missing"),
-            self.assertRaises(SystemExit) as cm,
-        ):
-            self._run()
+        with self.assertRaises(SystemExit) as cm:
+            self._run(THELOUNGE_DB=self.db_path + ".missing")
         self.assertEqual(cm.exception.code, 1)
 
 

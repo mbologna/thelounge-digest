@@ -7,7 +7,7 @@ author: Michele Bologna
 base_variant: alpine
 build_packages: ''
 codecov: false
-coverage_fail_under: 96
+coverage_fail_under: 98
 description: 'Scheduled IRC digests for TheLounge: reads its SQLite logs and sends
     nick-coloured HTML digests with trending links and keyword highlights through
     Apprise'

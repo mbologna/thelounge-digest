@@ -1,7 +1,7 @@
 # Copier's record of this project's template answers. Don't edit by hand:
 # `copier update` (or Renovate's copier manager) reads it to apply
 # template changes.
-_commit: v2.0.0
+_commit: v2.1.0
 _src_path: https://github.com/mbologna/python-app-template.git
 author: Michele Bologna
 base_variant: alpine
@@ -13,6 +13,7 @@ description: 'Scheduled IRC digests for TheLounge: reads its SQLite logs and sen
     Apprise'
 entrypoint: entrypoint
 forge: github
+image_platforms: ''
 image_uid: 1000
 image_user: ''
 kind: app
@@ -22,8 +23,10 @@ notifications: true
 owned_files: []
 package_name: thelounge_digest
 port: 0
+precommit_exclude: ''
 project_name: thelounge-digest
 releases: true
+repo_public: true
 runtime_env: ''
 runtime_packages: tzdata
 sample_code: false
